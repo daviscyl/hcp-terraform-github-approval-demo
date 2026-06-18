@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  deployments: write
 
 concurrency:
   group: hcp-terraform-approval-demo
@@ -67,6 +68,47 @@ jobs:
           configuration_version: ${{ steps.upload-configuration.outputs.configuration_version_id }}
           message: "GitHub Actions run ${{ github.run_id }}"
           workspace: ${{ env.TF_WORKSPACE }}
+
+      - name: Publish HCP Terraform plan deployment
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HCP_RUN_LINK: ${{ steps.create-run.outputs.run_link }}
+        run: |
+          deployment_payload="$(jq -n \
+            --arg description "HCP Terraform plan for GitHub Actions run ${GITHUB_RUN_ID}" \
+            --arg ref "${GITHUB_SHA}" \
+            '{
+              auto_merge: false,
+              description: $description,
+              environment: "hcp-terraform-plan",
+              production_environment: false,
+              ref: $ref,
+              required_contexts: []
+            }')"
+          deployment="$(curl --fail --silent --show-error \
+            --request POST \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --data "${deployment_payload}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/deployments")"
+          deployment_id="$(jq -r '.id' <<<"${deployment}")"
+          status_payload="$(jq -n \
+            --arg environment_url "${HCP_RUN_LINK}" \
+            --arg log_url "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            '{
+              description: "HCP Terraform plan is ready for human review",
+              environment_url: $environment_url,
+              log_url: $log_url,
+              state: "success"
+            }')"
+          curl --fail --silent --show-error \
+            --request POST \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --data "${status_payload}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/deployments/${deployment_id}/statuses"
 
       - name: Publish HCP Terraform review link
         env:
