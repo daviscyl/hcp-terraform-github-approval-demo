@@ -1,0 +1,100 @@
+name: HCP Terraform approval demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: "Value to store after the HCP Terraform run is approved"
+        required: true
+        default: "Reviewed HCP Terraform change"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hcp-terraform-approval-demo
+  cancel-in-progress: false
+
+jobs:
+  hcp-plan:
+    name: Create HCP Terraform plan
+    runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.create-run.outputs.run_id }}
+      run_link: ${{ steps.create-run.outputs.run_link }}
+    env:
+      TF_API_TOKEN: ${{ secrets.HCP_TERRAFORM_PLAN_TOKEN }}
+      TF_CLOUD_ORGANIZATION: ${{ vars.HCP_TERRAFORM_ORGANIZATION }}
+      TF_VAR_demo_message: ${{ toJSON(format('{0} (GitHub run {1})', inputs.message, github.run_number)) }}
+      TF_WORKSPACE: ${{ vars.HCP_TERRAFORM_WORKSPACE }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Upload Terraform configuration
+        id: upload-configuration
+        uses: hashicorp/tfc-workflows-github/actions/upload-configuration@8e08d1ba957673f5fbf971a22b3219639dc45661 # v1.3.2
+        with:
+          directory: .
+          workspace: ${{ env.TF_WORKSPACE }}
+
+      - name: Verify HCP Terraform workspace requires confirmation
+        run: |
+          workspace="$(
+            curl --fail --silent --show-error \
+              --header "Authorization: Bearer ${TF_API_TOKEN}" \
+              --header 'Content-Type: application/vnd.api+json' \
+              "https://app.terraform.io/api/v2/organizations/${TF_CLOUD_ORGANIZATION}/workspaces/${TF_WORKSPACE}"
+          )"
+          auto_apply="$(jq -r '.data.attributes["auto-apply"]' <<<"${workspace}")"
+          execution_mode="$(jq -r '.data.attributes["execution-mode"]' <<<"${workspace}")"
+
+          if [[ "${auto_apply}" != "false" ]]; then
+            printf 'HCP Terraform workspace must have auto-apply disabled.\n' >&2
+            exit 1
+          fi
+
+          if [[ "${execution_mode}" != "remote" ]]; then
+            printf 'HCP Terraform workspace must use remote execution.\n' >&2
+            exit 1
+          fi
+
+      - name: Create HCP Terraform run
+        id: create-run
+        uses: hashicorp/tfc-workflows-github/actions/create-run@8e08d1ba957673f5fbf971a22b3219639dc45661 # v1.3.2
+        with:
+          configuration_version: ${{ steps.upload-configuration.outputs.configuration_version_id }}
+          message: "GitHub Actions run ${{ github.run_id }}"
+          workspace: ${{ env.TF_WORKSPACE }}
+
+      - name: Publish HCP Terraform review link
+        env:
+          HCP_RUN_LINK: ${{ steps.create-run.outputs.run_link }}
+        run: |
+          {
+            echo "## HCP Terraform plan ready"
+            echo
+            echo "Review the exact HCP Terraform run that will be applied:"
+            echo
+            echo "[Open HCP Terraform run](${HCP_RUN_LINK})"
+            echo
+            echo "The next job waits for a GitHub environment approval."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  hcp-apply:
+    name: Apply reviewed HCP Terraform run
+    needs: hcp-plan
+    runs-on: ubuntu-latest
+    environment:
+      name: hcp-terraform-apply
+      url: ${{ needs.hcp-plan.outputs.run_link }}
+    env:
+      TF_API_TOKEN: ${{ secrets.HCP_TERRAFORM_APPLY_TOKEN }}
+      TF_CLOUD_ORGANIZATION: ${{ vars.HCP_TERRAFORM_ORGANIZATION }}
+    steps:
+      - name: Apply the reviewed HCP Terraform run
+        uses: hashicorp/tfc-workflows-github/actions/apply-run@8e08d1ba957673f5fbf971a22b3219639dc45661 # v1.3.2
+        with:
+          comment: "Approved through GitHub Actions run ${{ github.run_id }}"
+          run: ${{ needs.hcp-plan.outputs.run_id }}
